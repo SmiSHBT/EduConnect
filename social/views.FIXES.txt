@@ -1,0 +1,93 @@
+# ==============================================
+# FIXES FOR backend/social/views.py
+# ==============================================
+# 
+# ISSUE: REST API send_message doesn't trigger Socket.IO real-time events
+# IMPACT: Messages sent via REST don't appear in real-time for the receiver
+# 
+# SOLUTION: Add Socket.IO emit after message creation
+# This ensures real-time synchronization whether message comes from Socket.IO or REST
+# ==============================================
+
+# In your send_message view (around line 263), make these changes:
+
+# ADD THIS IMPORT at top of file:
+import requests
+import os
+from django.conf import settings
+
+# REPLACE the send_message function with:
+
+@api_view(['POST'])
+@permission_classes([permissions.IsAuthenticated])
+def send_message(request):
+    """Send a chat message"""
+    # Check if users are blocked before validation
+    receiver_id = request.data.get('receiver')
+    if receiver_id:
+        try:
+            receiver = User.objects.get(id=receiver_id)
+            is_blocked = BlockedUser.objects.filter(
+                (Q(blocker=request.user) & Q(blocked=receiver)) |
+                (Q(blocker=receiver) & Q(blocked=request.user))
+            ).exists()
+            if is_blocked:
+                return Response(
+                    {'error': 'You cannot message this user. One of you has blocked the other.'},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+        except User.DoesNotExist:
+            pass
+    
+    serializer = ChatMessageCreateSerializer(data=request.data, context={'request': request})
+    serializer.is_valid(raise_exception=True)
+    
+    message = ChatMessage.objects.create(
+        sender=request.user,
+        receiver=serializer.validated_data['receiver'],
+        message=serializer.validated_data['message']
+    )
+    
+    # FIX #1: Emit Socket.IO event so receiver sees message in real-time
+    # This is CRITICAL for REST fallback to work
+    try:
+        REALTIME_URL = os.environ.get('REALTIME_URL', 'http://localhost:3001')
+        receiver_id = serializer.validated_data['receiver'].id
+        
+        # Emit to the real-time server
+        requests.post(f"{REALTIME_URL}/api/notifications/send", json={
+            'userId': receiver_id,
+            'type': 'receive_message',
+            'message': f"New message from {request.user.username}",
+            'data': {
+                'messageId': message.id,
+                'sender': request.user.id,
+                'receiver': receiver_id,
+                'message': message.message,
+                'is_read': False,
+                'created_at': message.created_at.isoformat()
+            }
+        }, timeout=3)
+        
+        print(f"[send_message] Emitted Socket.IO event to user {receiver_id}")
+    except Exception as e:
+        # Log but don't fail - message is still saved in DB
+        print(f"[send_message] Warning: Could not emit Socket.IO event: {e}")
+    
+    return Response({
+        'message': 'Message sent',
+        'chat_message': ChatMessageSerializer(message).data
+    }, status=status.HTTP_201_CREATED)
+
+
+# ==============================================
+# ALTERNATIVE FIX (if you want direct Socket.IO integration):
+# ==============================================
+# Instead of the above, you can use python-socketio package:
+# 
+# 1. Install: pip install python-socketio python-engineio
+# 2. Create a socket client in Django
+# 3. Emit directly without HTTP request
+# 
+# But the HTTP approach above is simpler and works everywhere.
+
